@@ -1045,63 +1045,79 @@ public:
         double x, y, yaw, v(0), w(0);
         double t;
 
-        if (!simulate_control_)
+        // A failed pose read skips only this publication, not the main loop.
+        do
         {
-          t = YP::YPSpur_get_pos(YP::CS_BS, &x, &y, &yaw);
-          if (t <= 0.0)
-            break;
-          YP::YPSpur_get_vel(&v, &w);
-        }
-        else
-        {
-          t = this->get_clock()->now().seconds();
-          if (cmd_vel_)
+          if (!simulate_control_)
           {
-            v = cmd_vel_->linear.x;
-            w = cmd_vel_->angular.z;
+            t = YP::YPSpur_get_pos(YP::CS_BS, &x, &y, &yaw);
+            if (t <= 0.0)
+            {
+              RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                                  "Skipping odometry: failed to get pose timestamp");
+              break;
+            }
+            YP::YPSpur_get_vel(&v, &w);
           }
-          yaw = tf2::getYaw(odom.pose.pose.orientation) + dt * w;
-          x = odom.pose.pose.position.x + dt * v * cosf(yaw);
-          y = odom.pose.pose.position.y + dt * v * sinf(yaw);
-        }
-
-        const rclcpp::Time current_stamp(static_cast<int64_t>(t * 1e9), rcl_clock_type_t::RCL_ROS_TIME);
-        if (!avoid_publishing_duplicated_odom_ || (current_stamp > previous_odom_stamp_))
-        {
-          odom.header.stamp = current_stamp;
-          odom.pose.pose.position.x = x;
-          odom.pose.pose.position.y = y;
-          odom.pose.pose.position.z = 0;
-          odom.pose.pose.orientation = tf2::toMsg(tf2::Quaternion(z_axis_, yaw));
-          odom.twist.twist.linear.x = v;
-          odom.twist.twist.linear.y = 0;
-          odom.twist.twist.angular.z = w;
-          p_pub_odometry_->publish(odom);
-
-          if (publish_odom_tf_)
+          else
           {
-            odom_trans.header.stamp = current_stamp + rclcpp::Duration::from_seconds(tf_time_offset_);
-            odom_trans.transform.translation.x = x;
-            odom_trans.transform.translation.y = y;
-            odom_trans.transform.translation.z = 0;
-            odom_trans.transform.rotation = odom.pose.pose.orientation;
-            p_tf_broadcaster_->sendTransform(odom_trans);
+            t = this->get_clock()->now().seconds();
+            if (cmd_vel_)
+            {
+              v = cmd_vel_->linear.x;
+              w = cmd_vel_->angular.z;
+            }
+            yaw = tf2::getYaw(odom.pose.pose.orientation) + dt * w;
+            x = odom.pose.pose.position.x + dt * v * cosf(yaw);
+            y = odom.pose.pose.position.y + dt * v * sinf(yaw);
           }
-        }
-        previous_odom_stamp_ = current_stamp;
 
-        if (!simulate_control_)
+          const rclcpp::Time current_stamp(static_cast<int64_t>(t * 1e9), rcl_clock_type_t::RCL_ROS_TIME);
+          if (!avoid_publishing_duplicated_odom_ || (current_stamp > previous_odom_stamp_))
+          {
+            odom.header.stamp = current_stamp;
+            odom.pose.pose.position.x = x;
+            odom.pose.pose.position.y = y;
+            odom.pose.pose.position.z = 0;
+            odom.pose.pose.orientation = tf2::toMsg(tf2::Quaternion(z_axis_, yaw));
+            odom.twist.twist.linear.x = v;
+            odom.twist.twist.linear.y = 0;
+            odom.twist.twist.angular.z = w;
+            p_pub_odometry_->publish(odom);
+
+            if (publish_odom_tf_)
+            {
+              odom_trans.header.stamp = current_stamp + rclcpp::Duration::from_seconds(tf_time_offset_);
+              odom_trans.transform.translation.x = x;
+              odom_trans.transform.translation.y = y;
+              odom_trans.transform.translation.z = 0;
+              odom_trans.transform.rotation = odom.pose.pose.orientation;
+              p_tf_broadcaster_->sendTransform(odom_trans);
+            }
+          }
+          previous_odom_stamp_ = current_stamp;
+        } while (false);
+
+        // Wrench acquisition is independent of pose and joint acquisition.
+        do
         {
-          t = YP::YPSpur_get_force(&wrench.wrench.force.x, &wrench.wrench.torque.z);
-          if (t <= 0.0)
-            break;
-        }
-        wrench.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9), rcl_clock_type_t::RCL_ROS_TIME);;
-        wrench.wrench.force.y = 0;
-        wrench.wrench.force.z = 0;
-        wrench.wrench.torque.x = 0;
-        wrench.wrench.torque.y = 0;
-        p_pub_wrench_stamped_->publish(wrench);
+          if (!simulate_control_)
+          {
+            t = YP::YPSpur_get_force(&wrench.wrench.force.x, &wrench.wrench.torque.z);
+            if (t <= 0.0)
+            {
+              RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                                  "Skipping wrench: failed to get force timestamp");
+              break;
+            }
+          }
+          wrench.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9), rcl_clock_type_t::RCL_ROS_TIME);;
+          wrench.wrench.force.y = 0;
+          wrench.wrench.force.z = 0;
+          wrench.wrench.torque.x = 0;
+          wrench.wrench.torque.y = 0;
+          p_pub_wrench_stamped_->publish(wrench);
+        } while (false);
 
         if (frames_["origin"].length() > 0)
         {
@@ -1129,286 +1145,299 @@ public:
       }
       if (joints_.size() > 0)
       {
-        double t;
-        if (!simulate_control_)
+        // On failure, skip joint publication, TF and trajectory calculations.
+        // Keep the main loop alive for callbacks, diagnostics and command expiry.
+        do
         {
-          t = -1.0;
-          const auto joint_state_deadline =
-              std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-          while (t < 0.0 && !g_shutdown)
+          double t;
+          if (!simulate_control_)
           {
-            int i = 0;
-            for (auto& j : joints_)
+            t = -1.0;
+            const auto joint_state_deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            while (t < 0.0 && !g_shutdown)
             {
-              const double t0 = YP::YP_get_joint_ang(j.id_, &joint.position[i]);
-              const double t1 = YP::YP_get_joint_vel(j.id_, &joint.velocity[i]);
-              const double t2 = YP::YP_get_joint_torque(j.id_, &joint.effort[i]);
+              int i = 0;
+              for (auto& j : joints_)
+              {
+                const double t0 = YP::YP_get_joint_ang(j.id_, &joint.position[i]);
+                const double t1 = YP::YP_get_joint_vel(j.id_, &joint.velocity[i]);
+                const double t2 = YP::YP_get_joint_torque(j.id_, &joint.effort[i]);
 
-              if (t0 != t1 || t1 != t2)
-              {
-                // Retry if updated during this joint
-                t = -1.0;
-                break;
-              }
-              if (t < 0.0)
-              {
-                t = t0;
-              }
-              else if (t != t0)
-              {
-                // Retry if updated during loops
-                t = -1.0;
-                break;
-              }
-              if (last_joint_t_ == t) {
-                // Retry if message timestamp is same as that of the last.
-                t = -1.0;
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                break;
-              }
-              i++;
-            }
-            if (t < 0.0 && std::chrono::steady_clock::now() >= joint_state_deadline)
-            {
-              RCLCPP_ERROR(
-                  this->get_logger(),
-                  "Joint state timestamp did not update within 100 ms");
-              return false;
-            }
-          }
-          if (t <= 0.0)
-            break;
-          last_joint_t_ = t;
-          joint.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9), rcl_clock_type_t::RCL_ROS_TIME);
-        }
-        else
-        {
-          t = this->get_clock()->now().seconds();
-          for (unsigned int i = 0; i < joints_.size(); i++)
-          {
-            auto vel_prev = joint.velocity[i];
-            switch (joints_[i].control_)
-            {
-              case JointParams::STOP:
-                break;
-              case JointParams::TRAJECTORY:
-              case JointParams::POSITION:
-              case JointParams::VELOCITY:
-                switch (joints_[i].control_)
+                if (t0 != t1 || t1 != t2)
                 {
-                  case JointParams::POSITION:
-                  {
-                    float position_err = joints_[i].angle_ref_ - joint.position[i];
-                    joints_[i].vel_ref_ = sqrtf(2.0 * joints_[i].accel_ * fabs(position_err));
-                    if (joints_[i].vel_ref_ > joints_[i].vel_)
-                      joints_[i].vel_ref_ = joints_[i].vel_;
-                    if (position_err < 0)
-                      joints_[i].vel_ref_ = -joints_[i].vel_ref_;
-                  }
+                  // Retry if updated during this joint
+                  t = -1.0;
                   break;
-                  case JointParams::TRAJECTORY:
+                }
+                if (t < 0.0)
+                {
+                  t = t0;
+                }
+                else if (t != t0)
+                {
+                  // Retry if updated during loops
+                  t = -1.0;
+                  break;
+                }
+                if (last_joint_t_ == t) {
+                  // Retry if message timestamp is same as that of the last.
+                  t = -1.0;
+                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                  break;
+                }
+                i++;
+              }
+              if (t < 0.0 && std::chrono::steady_clock::now() >= joint_state_deadline)
+              {
+                RCLCPP_WARN_THROTTLE(
+                    this->get_logger(), *this->get_clock(), 1000,
+                    "Skipping joint update: timestamp did not update within 100 ms");
+                // Leave the retry loop; the local scope below skips this update.
+                break;
+              }
+            }
+            if (t <= 0.0)
+            {
+              if (t == 0.0 && !g_shutdown)
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                                    "Skipping joint update: non-positive timestamp");
+              break;
+            }
+            last_joint_t_ = t;
+            joint.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9), rcl_clock_type_t::RCL_ROS_TIME);
+          }
+          else
+          {
+            t = this->get_clock()->now().seconds();
+            for (unsigned int i = 0; i < joints_.size(); i++)
+            {
+              auto vel_prev = joint.velocity[i];
+              switch (joints_[i].control_)
+              {
+                case JointParams::STOP:
+                  break;
+                case JointParams::TRAJECTORY:
+                case JointParams::POSITION:
+                case JointParams::VELOCITY:
+                  switch (joints_[i].control_)
                   {
-                    float position_err = joints_[i].angle_ref_ - joint.position[i];
-                    float v_sq = joints_[i].vel_end_ * joints_[i].vel_end_ + 2.0 * joints_[i].accel_ * position_err;
-                    joints_[i].vel_ref_ = sqrtf(fabs(v_sq));
-
-                    float vel_max;
-                    if (fabs(joints_[i].vel_) < fabs(joints_[i].vel_end_))
+                    case JointParams::POSITION:
                     {
-                      if (fabs(position_err) <
-                          (joints_[i].vel_end_ * joints_[i].vel_end_ - joints_[i].vel_ * joints_[i].vel_) /
-                              (2.0 * joints_[i].accel_))
-                        vel_max = fabs(joints_[i].vel_end_);
+                      float position_err = joints_[i].angle_ref_ - joint.position[i];
+                      joints_[i].vel_ref_ = sqrtf(2.0 * joints_[i].accel_ * fabs(position_err));
+                      if (joints_[i].vel_ref_ > joints_[i].vel_)
+                        joints_[i].vel_ref_ = joints_[i].vel_;
+                      if (position_err < 0)
+                        joints_[i].vel_ref_ = -joints_[i].vel_ref_;
+                    }
+                    break;
+                    case JointParams::TRAJECTORY:
+                    {
+                      float position_err = joints_[i].angle_ref_ - joint.position[i];
+                      float v_sq = joints_[i].vel_end_ * joints_[i].vel_end_ + 2.0 * joints_[i].accel_ * position_err;
+                      joints_[i].vel_ref_ = sqrtf(fabs(v_sq));
+
+                      float vel_max;
+                      if (fabs(joints_[i].vel_) < fabs(joints_[i].vel_end_))
+                      {
+                        if (fabs(position_err) <
+                            (joints_[i].vel_end_ * joints_[i].vel_end_ - joints_[i].vel_ * joints_[i].vel_) /
+                                (2.0 * joints_[i].accel_))
+                          vel_max = fabs(joints_[i].vel_end_);
+                        else
+                          vel_max = joints_[i].vel_;
+                      }
                       else
                         vel_max = joints_[i].vel_;
+
+                      if (joints_[i].vel_ref_ > vel_max)
+                        joints_[i].vel_ref_ = vel_max;
+                      if (position_err < 0)
+                        joints_[i].vel_ref_ = -joints_[i].vel_ref_;
                     }
-                    else
-                      vel_max = joints_[i].vel_;
-
-                    if (joints_[i].vel_ref_ > vel_max)
-                      joints_[i].vel_ref_ = vel_max;
-                    if (position_err < 0)
-                      joints_[i].vel_ref_ = -joints_[i].vel_ref_;
-                  }
-                  break;
-                  default:
                     break;
-                }
-                joint.velocity[i] = joints_[i].vel_ref_;
-                if (joint.velocity[i] < vel_prev - dt * joints_[i].accel_)
-                {
-                  joint.velocity[i] = vel_prev - dt * joints_[i].accel_;
-                }
-                else if (joint.velocity[i] > vel_prev + dt * joints_[i].accel_)
-                {
-                  joint.velocity[i] = vel_prev + dt * joints_[i].accel_;
-                }
-                joint.position[i] += joint.velocity[i] * dt;
-                break;
+                    default:
+                      break;
+                  }
+                  joint.velocity[i] = joints_[i].vel_ref_;
+                  if (joint.velocity[i] < vel_prev - dt * joints_[i].accel_)
+                  {
+                    joint.velocity[i] = vel_prev - dt * joints_[i].accel_;
+                  }
+                  else if (joint.velocity[i] > vel_prev + dt * joints_[i].accel_)
+                  {
+                    joint.velocity[i] = vel_prev + dt * joints_[i].accel_;
+                  }
+                  joint.position[i] += joint.velocity[i] * dt;
+                  break;
+              }
             }
+            joint.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9), rcl_clock_type_t::RCL_ROS_TIME);
           }
-          joint.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9), rcl_clock_type_t::RCL_ROS_TIME);
-        }
-        p_pub_joint_state_->publish(joint);
+          p_pub_joint_state_->publish(joint);
 
-        for (unsigned int i = 0; i < joints_.size(); i++)
-        {
-          joint_trans[i].transform.rotation = tf2::toMsg(tf2::Quaternion(z_axis_, joint.position[i]));
-          joint_trans[i].header.stamp = \
-            rclcpp::Time(static_cast<int64_t>(t * 1e9), 
-              rcl_clock_type_t::RCL_ROS_TIME) + rclcpp::Duration::from_seconds(tf_time_offset_);
-          p_tf_broadcaster_->sendTransform(joint_trans[i]);
-        }
-
-        for (unsigned int jid = 0; jid < joints_.size(); jid++)
-        {
-          if (joints_[jid].control_ != JointParams::TRAJECTORY)
-            continue;
-
-          auto& cmd_joint_ = joints_[jid].cmd_joint_;
-          auto t = now - cmd_joint_.header.stamp;
-          if (t < rclcpp::Duration::from_seconds(0.0))
-            continue;
-
-          bool done = true;
-          for (auto& cmd : cmd_joint_.points)
+          for (unsigned int i = 0; i < joints_.size(); i++)
           {
-            if (rclcpp::Duration(cmd.time_from_start) < rclcpp::Duration::from_seconds(0.0))
-              continue;
-            if (now > rclcpp::Time(cmd_joint_.header.stamp) + cmd.time_from_start)
-              continue;
-            done = false;
+            joint_trans[i].transform.rotation = tf2::toMsg(tf2::Quaternion(z_axis_, joint.position[i]));
+            joint_trans[i].header.stamp = \
+              rclcpp::Time(static_cast<int64_t>(t * 1e9),
+                rcl_clock_type_t::RCL_ROS_TIME) + rclcpp::Duration::from_seconds(tf_time_offset_);
+            p_tf_broadcaster_->sendTransform(joint_trans[i]);
+          }
 
-            double ang_err = cmd.positions[0] - joint.position[jid];
-            double& vel_end_ = cmd.velocities[0];
-            double& vel_start = joint.velocity[jid];
-            auto t_left = rclcpp::Duration(cmd.time_from_start) - t;
+          for (unsigned int jid = 0; jid < joints_.size(); jid++)
+          {
+            if (joints_[jid].control_ != JointParams::TRAJECTORY)
+              continue;
 
-            double v;
-            double v_min;
-            bool v_found = true;
-            while (true)
+            auto& cmd_joint_ = joints_[jid].cmd_joint_;
+            auto t = now - cmd_joint_.header.stamp;
+            if (t < rclcpp::Duration::from_seconds(0.0))
+              continue;
+
+            bool done = true;
+            for (auto& cmd : cmd_joint_.points)
             {
-              // RCLCPP_INFO(this->get_logger(), 
-              //   "st: %0.3f, en: %0.3f, err: %0.3f, t: %0.3f", vel_start, vel_end_, ang_err, t_left.seconds());
-              int s;
-              if (vel_end_ > vel_start)
-                s = 1;
-              else
-                s = -1;
-              v = (s * (vel_start + vel_end_) * (vel_start - vel_end_) +
-                   ang_err * joints_[jid].accel_ * 2.0) /
-                  (2.0 * s * (vel_start - vel_end_) + joints_[jid].accel_ * 2.0 * (t_left.seconds()));
+              if (rclcpp::Duration(cmd.time_from_start) < rclcpp::Duration::from_seconds(0.0))
+                continue;
+              if (now > rclcpp::Time(cmd_joint_.header.stamp) + cmd.time_from_start)
+                continue;
+              done = false;
 
-              double err_deacc;
-              err_deacc = fabs(vel_end_ * vel_end_ - v * v) / (joints_[jid].accel_ * 2.0);
-              // RCLCPP_INFO(this->get_logger(), "v+-: %0.3f", v);
-              v_min = fabs(v);
-              if ((vel_start * s <= v * s || err_deacc >= fabs(ang_err)) &&
-                  v * s <= vel_end_ * s)
+              double ang_err = cmd.positions[0] - joint.position[jid];
+              double& vel_end_ = cmd.velocities[0];
+              double& vel_start = joint.velocity[jid];
+              auto t_left = rclcpp::Duration(cmd.time_from_start) - t;
+
+              double v;
+              double v_min;
+              bool v_found = true;
+              while (true)
+              {
+                // RCLCPP_INFO(this->get_logger(),
+                //   "st: %0.3f, en: %0.3f, err: %0.3f, t: %0.3f", vel_start, vel_end_, ang_err, t_left.seconds());
+                int s;
+                if (vel_end_ > vel_start)
+                  s = 1;
+                else
+                  s = -1;
+                v = (s * (vel_start + vel_end_) * (vel_start - vel_end_) +
+                     ang_err * joints_[jid].accel_ * 2.0) /
+                    (2.0 * s * (vel_start - vel_end_) + joints_[jid].accel_ * 2.0 * (t_left.seconds()));
+
+                double err_deacc;
+                err_deacc = fabs(vel_end_ * vel_end_ - v * v) / (joints_[jid].accel_ * 2.0);
+                // RCLCPP_INFO(this->get_logger(), "v+-: %0.3f", v);
+                v_min = fabs(v);
+                if ((vel_start * s <= v * s || err_deacc >= fabs(ang_err)) &&
+                    v * s <= vel_end_ * s)
+                  break;
+
+                v_min = DBL_MAX;
+
+                auto vf = [](const double& st, const double& en,
+                             const double& acc, const double& err, const double& t,
+                             const int& sig, const int& sol, double& ret)
+                {
+                  double sq;
+                  sq = -4.0 * st * st +
+                       8.0 * st * en -
+                       4.0 * en * en +
+                       4.0 * sig * acc * 2 * (t * (st + en) - 2.0 * err) +
+                       4.0 * acc * acc * t * t;
+                  if (sq < 0)
+                    return false;
+
+                  ret = (2.0 * sig * (st + en) + 2.0 * acc * t + sol * sqrt(sq)) / (4.0 * sig);
+
+                  return true;
+                };
+
+                v_found = false;
+
+                if (vf(vel_start, vel_end_, joints_[jid].accel_, ang_err, t_left.seconds(),
+                       1, 1, v))
+                {
+                  // RCLCPP_INFO(this->get_logger(), "v++: sol+ %0.3f", v);
+                  if (v >= vel_start && v >= vel_end_)
+                  {
+                    if (v_min > fabs(v))
+                      v_min = fabs(v);
+                    v_found = true;
+                  }
+                }
+                if (vf(vel_start, vel_end_, joints_[jid].accel_, ang_err, t_left.seconds(),
+                       -1, 1, v))
+                {
+                  // RCLCPP_INFO(this->get_logger(), "v--: sol+ %0.3f", v);
+                  if (v <= vel_start && v <= vel_end_)
+                  {
+                    if (v_min > fabs(v))
+                      v_min = fabs(v);
+                    v_found = true;
+                  }
+                }
+                if (vf(vel_start, vel_end_, joints_[jid].accel_, ang_err, t_left.seconds(),
+                       1, -1, v))
+                {
+                  // RCLCPP_INFO(this->get_logger(), "v++: sol- %0.3f", v);
+                  if (v >= vel_start && v >= vel_end_)
+                  {
+                    if (v_min > fabs(v))
+                      v_min = fabs(v);
+                    v_found = true;
+                  }
+                }
+                if (vf(vel_start, vel_end_, joints_[jid].accel_, ang_err, t_left.seconds(),
+                       -1, -1, v))
+                {
+                  // RCLCPP_INFO(this->get_logger(), "v--: sol- %0.3f", v);
+                  if (v <= vel_start && v <= vel_end_)
+                  {
+                    if (v_min > fabs(v))
+                      v_min = fabs(v);
+                    v_found = true;
+                  }
+                }
                 break;
-
-              v_min = DBL_MAX;
-
-              auto vf = [](const double& st, const double& en,
-                           const double& acc, const double& err, const double& t,
-                           const int& sig, const int& sol, double& ret)
-              {
-                double sq;
-                sq = -4.0 * st * st +
-                     8.0 * st * en -
-                     4.0 * en * en +
-                     4.0 * sig * acc * 2 * (t * (st + en) - 2.0 * err) +
-                     4.0 * acc * acc * t * t;
-                if (sq < 0)
-                  return false;
-
-                ret = (2.0 * sig * (st + en) + 2.0 * acc * t + sol * sqrt(sq)) / (4.0 * sig);
-
-                return true;
-              };
-
-              v_found = false;
-
-              if (vf(vel_start, vel_end_, joints_[jid].accel_, ang_err, t_left.seconds(),
-                     1, 1, v))
-              {
-                // RCLCPP_INFO(this->get_logger(), "v++: sol+ %0.3f", v);
-                if (v >= vel_start && v >= vel_end_)
-                {
-                  if (v_min > fabs(v))
-                    v_min = fabs(v);
-                  v_found = true;
-                }
               }
-              if (vf(vel_start, vel_end_, joints_[jid].accel_, ang_err, t_left.seconds(),
-                     -1, 1, v))
+              if (v_found)
               {
-                // RCLCPP_INFO(this->get_logger(), "v--: sol+ %0.3f", v);
-                if (v <= vel_start && v <= vel_end_)
-                {
-                  if (v_min > fabs(v))
-                    v_min = fabs(v);
-                  v_found = true;
-                }
+                // RCLCPP_INFO(this->get_logger(), "v: %0.3f", v_min);
+                joints_[jid].angle_ref_ = cmd.positions[0];
+                joints_[jid].vel_end_ = vel_end_;
+                joints_[jid].vel_ = v_min;
+
+                YP::YP_set_joint_vel(joints_[jid].id_, v_min);
+                YP::YP_set_joint_accel(joints_[jid].id_, joints_[jid].accel_);
+                YP::YP_joint_ang_vel(joints_[jid].id_, cmd.positions[0], vel_end_);
               }
-              if (vf(vel_start, vel_end_, joints_[jid].accel_, ang_err, t_left.seconds(),
-                     1, -1, v))
+              else
               {
-                // RCLCPP_INFO(this->get_logger(), "v++: sol- %0.3f", v);
-                if (v >= vel_start && v >= vel_end_)
-                {
-                  if (v_min > fabs(v))
-                    v_min = fabs(v);
-                  v_found = true;
-                }
-              }
-              if (vf(vel_start, vel_end_, joints_[jid].accel_, ang_err, t_left.seconds(),
-                     -1, -1, v))
-              {
-                // RCLCPP_INFO(this->get_logger(), "v--: sol- %0.3f", v);
-                if (v <= vel_start && v <= vel_end_)
-                {
-                  if (v_min > fabs(v))
-                    v_min = fabs(v);
-                  v_found = true;
-                }
+                RCLCPP_ERROR(this->get_logger(), "Impossible trajectory given");
               }
               break;
             }
-            if (v_found)
-            {
-              // RCLCPP_INFO(this->get_logger(), "v: %0.3f", v_min);
-              joints_[jid].angle_ref_ = cmd.positions[0];
-              joints_[jid].vel_end_ = vel_end_;
-              joints_[jid].vel_ = v_min;
 
-              YP::YP_set_joint_vel(joints_[jid].id_, v_min);
-              YP::YP_set_joint_accel(joints_[jid].id_, joints_[jid].accel_);
-              YP::YP_joint_ang_vel(joints_[jid].id_, cmd.positions[0], vel_end_);
-            }
-            else
+            if (done)
             {
-              RCLCPP_ERROR(this->get_logger(), "Impossible trajectory given");
-            }
-            break;
-          }
-
-          if (done)
-          {
-            if ((joints_[jid].vel_end_ > 0.0 &&
-                 joints_[jid].angle_ref_ > joint.position[jid] &&
-                 joints_[jid].angle_ref_ < joint.position[jid] + joints_[jid].vel_ref_ * dt) ||
-                (joints_[jid].vel_end_ < 0.0 &&
-                 joints_[jid].angle_ref_ < joint.position[jid] &&
-                 joints_[jid].angle_ref_ > joint.position[jid] + joints_[jid].vel_ref_ * dt))
-            {
-              joints_[jid].control_ = JointParams::VELOCITY;
-              joints_[jid].vel_ref_ = joints_[jid].vel_end_;
+              if ((joints_[jid].vel_end_ > 0.0 &&
+                   joints_[jid].angle_ref_ > joint.position[jid] &&
+                   joints_[jid].angle_ref_ < joint.position[jid] + joints_[jid].vel_ref_ * dt) ||
+                  (joints_[jid].vel_end_ < 0.0 &&
+                   joints_[jid].angle_ref_ < joint.position[jid] &&
+                   joints_[jid].angle_ref_ > joint.position[jid] + joints_[jid].vel_ref_ * dt))
+              {
+                joints_[jid].control_ = JointParams::VELOCITY;
+                joints_[jid].vel_ref_ = joints_[jid].vel_end_;
+              }
             }
           }
-        }
+        } while (false);
       }
+      if (g_shutdown)
+        break;
       for (int i = 0; i < AD_NUM_; i++)
       {
         if (ads_[i].enable_)

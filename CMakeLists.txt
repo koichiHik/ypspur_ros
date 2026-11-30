@@ -138,4 +138,17 @@ install(
 #   roslint_add_test()
 # endif()
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_pytest REQUIRED)
+  # Used only by the test subprocess via LD_PRELOAD; never installed.
+  add_library(ypspur_test_api SHARED test/fake_ypspur.cpp)
+  ament_add_pytest_test(runtime_data_failures test/test_runtime_data_failures.py
+    TIMEOUT 120
+    ENV "YPSPUR_TEST_NODE=$<TARGET_FILE:ypspur_ros_node>"
+        "YPSPUR_TEST_API_LIBRARY=$<TARGET_FILE:ypspur_test_api>"
+        "PYTHONDONTWRITEBYTECODE=1"
+  )
+  set_tests_properties(runtime_data_failures PROPERTIES RUN_SERIAL TRUE)
+endif()
+
 ament_package()
