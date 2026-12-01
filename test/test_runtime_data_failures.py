@@ -8,6 +8,8 @@ import time
 import pytest
 import rclpy
 from diagnostic_msgs.msg import DiagnosticArray
+from ypspur_ros.msg import ConnectionState
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from geometry_msgs.msg import Twist, WrenchStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import JointState
@@ -35,15 +37,49 @@ def observer(tmp_path_factory):
     rclpy.shutdown()
 
 
+@pytest.fixture(scope="module")
+def blocked_probe_library(tmp_path_factory):
+    """Block only the test API's reconnect probe while DDS keeps receiving."""
+    directory = tmp_path_factory.mktemp("blocked_probe_api")
+    source = directory / "blocked_probe.cpp"
+    library = directory / "libblocked_probe.so"
+    source.write_text(r'''
+#include <cstdlib>
+#include <dlfcn.h>
+#include <fstream>
+#include <string>
+#include <unistd.h>
+extern "C" int YPSpur_initex_reconnect(int key, int timeout_ms)
+{
+  if (const char *path = std::getenv("YPSPUR_TEST_PROBE_GATE_FILE"))
+  {
+    if (std::ifstream(path).good())
+    {
+      std::ofstream(std::string(path) + ".entered") << "blocked\n";
+      while (std::ifstream(path).good()) usleep(1000);
+    }
+  }
+  using Init = int (*)(int, int);
+  return reinterpret_cast<Init>(dlsym(RTLD_NEXT, "YPSpur_initex_reconnect"))(key, timeout_ms);
+}
+''')
+    subprocess.run(["c++", "-std=c++11", "-shared", "-fPIC", str(source),
+                    "-ldl", "-o", str(library)], check=True, capture_output=True, text=True)
+    return library
+
+
 class RunningNode:
-    def __init__(self, observer, directory, *, simulate=False):
+    def __init__(self, observer, directory, *, simulate=False, initial_mode="normal",
+                 probe_library=None):
         self.observer = observer
         self.directory = directory
         self.mode_file = directory / "mode"
         self.command_file = directory / "commands"
         self.joint_command_file = directory / "joint_commands"
+        self.probe_gate_file = directory / "probe_gate"
+        self.probe_entered_file = directory / "probe_gate.entered"
         self.output_file = directory / "node.log"
-        self.set_mode("normal")
+        self.set_mode(initial_mode)
         params = {
             "port": "/dev/THIS_TEST_MUST_NOT_OPEN_HARDWARE",
             "ipc_key": 0x60000000 + os.getpid(), "simulate": False, "simulate_control": simulate,
@@ -68,7 +104,13 @@ class RunningNode:
         param_file.write_text(yaml.safe_dump({"/**": {"ros__parameters": params}}))
         self.messages = {"odom": [], "wrench": [], "joint_states": [], "diagnostics": []}
         self.transforms = []
+        self.connection_states = []
         self.subscriptions = []
+        self.subscriptions.append(observer.create_subscription(
+            ConnectionState, "/runtime_guard_test/connection_state",
+            self.connection_states.append,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL)))
         for topic, kind in (("odom", Odometry), ("wrench", WrenchStamped),
                             ("joint_states", JointState), ("diagnostics", DiagnosticArray)):
             self.subscriptions.append(observer.create_subscription(
@@ -79,6 +121,9 @@ class RunningNode:
         self.publisher = observer.create_publisher(Twist, "/runtime_guard_test/cmd_vel", 10)
         env = os.environ.copy()
         env["LD_PRELOAD"] = os.environ["YPSPUR_TEST_API_LIBRARY"]
+        if probe_library is not None:
+            env["LD_PRELOAD"] = str(probe_library) + ":" + env["LD_PRELOAD"]
+            env["YPSPUR_TEST_PROBE_GATE_FILE"] = str(self.probe_gate_file)
         env["YPSPUR_TEST_MODE_FILE"] = str(self.mode_file)
         env["YPSPUR_TEST_COMMAND_FILE"] = str(self.command_file)
         env["YPSPUR_TEST_JOINT_COMMAND_FILE"] = str(self.joint_command_file)
@@ -113,6 +158,7 @@ class RunningNode:
         return [tuple(map(float, line.split())) for line in self.command_file.read_text().splitlines()]
 
     def close(self):
+        self.probe_gate_file.unlink(missing_ok=True)
         if self.process.poll() is None:
             self.process.send_signal(signal.SIGINT)
         try:
@@ -257,9 +303,29 @@ def test_explicit_shutdown_is_preserved(running, mode):
     assert running.process.wait(timeout=5) == 0
 
 
-def test_connection_error_exit_is_not_changed(running):
-    running.set_mode("connection_error")
-    assert running.process.wait(timeout=5) == 1
+def test_connection_error_keeps_node_alive_and_recovers(running):
+    node = running
+    node.set_mode("connection_error")
+    node.pump(0.3)
+    before = len(node.messages["joint_states"])
+    node.pump(0.7)
+    assert node.process.poll() is None
+    assert len(node.messages["joint_states"]) == before
+    node.set_mode("normal")
+    node.wait_for(lambda: len(node.messages["joint_states"]) > before)
+    assert "event=disconnected" in node.output_file.read_text()
+    assert "event=recovered" in node.output_file.read_text()
+
+
+def test_coordinator_restart_preserves_published_wheel_position(running):
+    node = running
+    prior = list(node.messages["joint_states"][-1].position)
+    node.set_mode("connection_error")
+    node.pump(0.5)
+    before = len(node.messages["joint_states"])
+    node.set_mode("restarted")
+    node.wait_for(lambda: len(node.messages["joint_states"]) > before)
+    assert list(node.messages["joint_states"][-1].position) == pytest.approx(prior)
 
 
 def test_simulation_still_publishes(observer, tmp_path):
@@ -272,3 +338,117 @@ def test_simulation_still_publishes(observer, tmp_path):
         assert node.messages["odom"][-1].pose.pose.position.x == 0.0
     finally:
         node.close()
+
+
+def test_commands_queued_during_outage_are_not_replayed(running):
+    node = running
+    command = Twist()
+    command.linear.x = 0.43
+    node.wait_for(lambda: node.publisher.get_subscription_count() > 0)
+    node.publisher.publish(command)
+    node.wait_for(lambda: (0.43, 0.0) in node.commands())
+    node.set_mode("connection_error")
+    node.wait_for(lambda: node.connection_states and not node.connection_states[-1].connected)
+    command.linear.x = 0.78
+    for _ in range(5):
+        node.publisher.publish(command)
+        node.pump(0.02)
+    before = len(node.commands())
+    node.set_mode("normal")
+    node.wait_for(lambda: node.connection_states[-1].connected)
+    node.pump(0.1)
+    after = node.commands()[before:]
+    assert (0.0, 0.0) in after
+    assert (0.78, 0.0) not in node.commands()
+    command.linear.x = 0.24
+    node.publisher.publish(command)
+    node.wait_for(lambda: (0.24, 0.0) in node.commands())
+
+
+def test_multiple_trajectories_queued_during_probe_are_discarded(
+        observer, tmp_path, blocked_probe_library):
+    node = RunningNode(observer, tmp_path, probe_library=blocked_probe_library)
+    publisher = observer.create_publisher(
+        JointTrajectory, "/runtime_guard_test/joint_trajectory", 10)
+    try:
+        node.wait_for(lambda: all(node.messages.values()))
+        node.wait_for(lambda: publisher.get_subscription_count() > 0 and
+                      node.publisher.get_subscription_count() > 0)
+        node.probe_gate_file.touch()
+        node.set_mode("connection_error")
+        node.wait_for(lambda: node.connection_states and not node.connection_states[-1].connected)
+        node.wait_for(node.probe_entered_file.exists)
+
+        # The node is inside the synchronous reconnect probe, so no executor
+        # callback can consume these four pending samples (the subscription's
+        # KeepLast depth). Its DDS receive threads remain active.
+        for index in range(4):
+            trajectory = JointTrajectory()
+            trajectory.header.stamp = observer.get_clock().now().to_msg()
+            trajectory.joint_names = ["right", "left"]
+            point = JointTrajectoryPoint()
+            point.positions = [1.25 + index * 0.25, 1.5 + index * 0.25]
+            point.velocities = [0.0, 0.0]
+            point.time_from_start.sec = 8
+            trajectory.points = [point]
+            publisher.publish(trajectory)
+        command = Twist()
+        command.linear.x = 0.79
+        node.publisher.publish(command)
+        node.pump(0.15)
+        assert not node.joint_command_file.exists()
+        node.set_mode("normal")
+        node.probe_gate_file.unlink()
+        node.wait_for(lambda: node.connection_states[-1].connected)
+        node.pump(0.2)
+        assert not node.joint_command_file.exists(), node.joint_command_file.read_text()
+        assert (0.79, 0.0) not in node.commands()
+        assert "queued motion commands during connection recovery" in node.output_file.read_text()
+
+        # A new trajectory after the boundary still follows the original path.
+        trajectory.header.stamp = observer.get_clock().now().to_msg()
+        publisher.publish(trajectory)
+        node.wait_for(node.joint_command_file.exists)
+    finally:
+        observer.destroy_publisher(publisher)
+        node.close()
+
+
+def test_initial_connection_failure_waits_then_recovers(observer, tmp_path):
+    node = RunningNode(observer, tmp_path, initial_mode="connection_error")
+    try:
+        node.pump(0.7)
+        assert node.process.poll() is None
+        assert not node.messages["joint_states"]
+        node.set_mode("normal")
+        node.wait_for(lambda: bool(node.messages["joint_states"]))
+        assert node.connection_states[-1].connected
+    finally:
+        node.close()
+
+
+def test_explicit_shutdown_while_waiting_for_initial_connection(observer, tmp_path):
+    node = RunningNode(observer, tmp_path, initial_mode="connection_error")
+    try:
+        node.pump(0.3)
+        node.process.send_signal(signal.SIGINT)
+        assert node.process.wait(timeout=3) == 0
+    finally:
+        node.close()
+
+
+def test_connection_epochs_and_joint_tf_remain_consistent(running):
+    node = running
+    for mode in ("normal", "restarted", "normal"):
+        old_generation = node.connection_states[-1].generation
+        node.set_mode("connection_error")
+        node.wait_for(lambda: not node.connection_states[-1].connected)
+        node.set_mode(mode)
+        node.wait_for(lambda: node.connection_states[-1].connected and
+                      node.connection_states[-1].generation > old_generation)
+        node.pump(0.05)
+        joint = node.messages["joint_states"][-1]
+        for index, frame in enumerate(("right_out", "left_out")):
+            transform = next(t for t in reversed(node.transforms) if t.child_frame_id == frame)
+            assert transform.transform.rotation.z == pytest.approx(math.sin(joint.position[index]/2))
+            assert transform.transform.rotation.w == pytest.approx(math.cos(joint.position[index]/2))

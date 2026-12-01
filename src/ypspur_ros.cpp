@@ -30,6 +30,7 @@
 
 // Message (Original)
 #include "ypspur_ros/msg/control_mode.hpp"
+#include "ypspur_ros/msg/connection_state.hpp"
 #include "ypspur_ros/msg/digital_input.hpp"
 #include "ypspur_ros/msg/digital_output.hpp"
 #include "ypspur_ros/msg/joint_position_control.hpp"
@@ -75,6 +76,9 @@
 #include <chrono>
 #include <thread>
 #include <atomic>
+#include <spawn.h>
+#include <cerrno>
+extern char **environ;
 
 // #include <compatibility.h>
 
@@ -106,7 +110,7 @@ using SteadyClock = std::chrono::steady_clock;
 /**
  * Definition at file scope.
  */
-bool g_shutdown = false;
+volatile sig_atomic_t g_shutdown = 0;
 void sigintHandler(int)
 {
   g_shutdown = true;
@@ -162,6 +166,241 @@ private:
   double tf_time_offset_;
 
   pid_t pid_;
+  bool owns_coordinator_ = false;
+  bool external_coordinator_ = false;
+  bool ipc_connected_ = false;
+  bool connection_ready_ = false;
+  bool needs_joint_rebase_ = false;
+  bool stop_stale_motion_ = false;
+  bool diagnostics_connection_down_ = false;
+  int server_pid_ = 0;
+  int owned_queue_id_ = -1;
+  uint64_t connection_generation_ = 0;
+  std::string ad_mask_;
+  SteadyClock::time_point next_connection_attempt_{};
+  rclcpp::Publisher<ypspur_ros::msg::ConnectionState>::SharedPtr connection_pub_;
+  std::vector<double> joint_offsets_;
+  std::vector<double> last_published_positions_;
+
+  void connectionEvent(const char *event, const char *reason, double sample_time = 0.0)
+  {
+    RCLCPP_INFO(get_logger(),
+                "YPSPUR_ROS_CONNECTION event=%s generation=%lu pid=%d reason=%s",
+                event, static_cast<unsigned long>(connection_generation_),
+                static_cast<int>(pid_), reason);
+    if (std::string(event) == "disconnected" || std::string(event) == "recovered")
+    {
+      ypspur_ros::msg::ConnectionState state;
+      state.connected = std::string(event) == "recovered";
+      state.generation = connection_generation_;
+      state.header.stamp = state.connected
+          ? rclcpp::Time(static_cast<int64_t>(sample_time * 1e9), RCL_ROS_TIME)
+          : get_clock()->now();
+      state.reason = reason;
+      connection_pub_->publish(state);
+    }
+  }
+
+  void disconnect(const char *reason)
+  {
+    const bool notify = ipc_connected_ || connection_ready_;
+    if (connection_ready_ || cmd_vel_) stop_stale_motion_ = true;
+    ipc_connected_ = false;
+    connection_ready_ = false;
+    cmd_vel_.reset();
+    for (auto &joint : joints_)
+    {
+      joint.cmd_joint_.points.clear();
+      joint.vel_ref_ = 0.0;
+      if (joint.control_ != JointParams::STOP) joint.stop_on_reconnect_ = true;
+      joint.control_ = JointParams::STOP;
+    }
+    YP::YPSpur_close_client();
+    if (notify)
+      connectionEvent("disconnected", reason);
+  }
+
+  template<typename MessageT>
+  size_t discardPendingMotionCommands(
+      const typename rclcpp::Subscription<MessageT>::SharedPtr &subscription)
+  {
+    if (!subscription) return 0;
+    // Every motion subscription uses KeepLast. Taking at most its depth clears
+    // the pending history without following an indefinitely active publisher.
+    const size_t depth = subscription->get_actual_qos().get_rmw_qos_profile().depth;
+    size_t discarded = 0;
+    MessageT message;
+    rclcpp::MessageInfo info;
+    for (size_t i = 0; i < depth && !g_shutdown; ++i)
+    {
+      if (!subscription->take(message, info)) break;
+      ++discarded;
+    }
+    return discarded;
+  }
+
+  bool discardRecoveryMotionCommands()
+  {
+    try
+    {
+      size_t discarded = discardPendingMotionCommands<geometry_msgs::msg::Twist>(p_sub_cmd_vel_);
+      discarded += discardPendingMotionCommands<trajectory_msgs::msg::JointTrajectory>(p_sub_joint_traj_);
+      discarded += discardPendingMotionCommands<ypspur_ros::msg::JointPositionControl>(p_sub_joint_pos_);
+      for (const auto &joint : joints_)
+      {
+        for (const char *suffix : {"_vel", "_pos"})
+        {
+          const auto subscription = p_subs_float32_values_.find(joint.name_ + suffix);
+          if (subscription != p_subs_float32_values_.end())
+            discarded += discardPendingMotionCommands<std_msgs::msg::Float32>(subscription->second);
+        }
+      }
+      if (discarded > 0)
+        RCLCPP_INFO(get_logger(), "Discarded %zu queued motion commands during connection recovery", discarded);
+      return true;
+    }
+    catch (const std::exception &error)
+    {
+      // A middleware failure while draining is retried by the live main loop.
+      // Never mark ready with a history whose commands could not be removed.
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+                          "Waiting to discard recovery commands: %s", error.what());
+      return false;
+    }
+  }
+
+  bool launchCoordinator()
+  {
+    if (g_shutdown) return false;
+    std::vector<std::string> args{ypspur_bin_, "-d", port_, "--admask", ad_mask_,
+                                  "--msq-key", std::to_string(key_), "--reconnect"};
+    if (digital_input_enable_) args.push_back("--enable-get-digital-io");
+    if (simulate_) args.push_back("--without-device");
+    if (!param_file_.empty())
+    {
+      args.push_back("-p");
+      args.push_back(param_file_);
+    }
+    std::vector<char *> argv;
+    for (auto &arg : args) argv.push_back(&arg[0]);
+    argv.push_back(nullptr);
+    const int result = posix_spawnp(&pid_, ypspur_bin_.c_str(), nullptr, nullptr,
+                                   argv.data(), environ);
+    if (result != 0)
+    {
+      pid_ = 0;
+      RCLCPP_WARN(get_logger(), "YPSPUR_ROS_CONNECTION event=waiting reason=spawn_error errno=%d", result);
+      return false;
+    }
+    owns_coordinator_ = true;
+    connectionEvent("coordinator_started", "spawned");
+    return true;
+  }
+
+  void checkCoordinator()
+  {
+    if (!owns_coordinator_ || pid_ <= 0) return;
+    int status = 0;
+    const pid_t result = waitpid(pid_, &status, WNOHANG);
+    if (result != pid_ && !(result < 0 && errno == ECHILD)) return;
+    connectionEvent("coordinator_exited", "child_exit");
+    if (external_coordinator_ && server_pid_ != 0 && server_pid_ != pid_)
+    {
+      pid_ = 0;
+      owns_coordinator_ = false;
+      return;
+    }
+    RCLCPP_WARN(get_logger(), "coordinator wait status=%d", status);
+    // A verified owned server has stopped. Drop its old queued commands,
+    // including commands from other clients; do not inspect the last sender
+    // as though it were the owner. Never remove a replacement queue.
+    if (owned_queue_id_ >= 0 && msgget(key_, 0666) == owned_queue_id_)
+      msgctl(owned_queue_id_, IPC_RMID, nullptr);
+    owned_queue_id_ = -1;
+    pid_ = 0;
+    needs_joint_rebase_ = !last_published_positions_.empty();
+    disconnect("coordinator_exit");
+    next_connection_attempt_ = SteadyClock::now();
+  }
+
+  bool ensureConnection()
+  {
+    if (g_shutdown) return false;
+    checkCoordinator();
+    if (ipc_connected_ && !YP::YP_get_error_state()) return true;
+    if (ipc_connected_) disconnect("ipc_error");
+    const auto now = SteadyClock::now();
+    if (now < next_connection_attempt_) return false;
+    next_connection_attempt_ = now + std::chrono::milliseconds(500);
+    if (owns_coordinator_ && pid_ == 0 && !external_coordinator_) launchCoordinator();
+    if (YP::YPSpur_initex_reconnect(key_, 100) < 0)
+    {
+      if (pid_ == 0 && !external_coordinator_) launchCoordinator();
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                          "YPSPUR_ROS_CONNECTION event=waiting reason=ipc_unavailable");
+      return false;
+    }
+    double v = 0.0, w = 0.0;
+    if (YP::YPSpur_get_vel(&v, &w) < 0.0 || YP::YP_get_error_state())
+    {
+      // An existing queue with an unresponsive, unknown owner is not proof
+      // that its coordinator is dead. Keep waiting; only reap/restart children
+      // we actually launched, never delete a live external client's queue.
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                          "YPSPUR_ROS_CONNECTION event=waiting reason=ipc_unresponsive");
+      return false;
+    }
+    if (g_shutdown) return false;
+    const int observed_pid = YP::YPSpur_get_coordinator_pid();
+    if (owns_coordinator_ && pid_ > 0 && observed_pid > 0 && observed_pid != pid_)
+    {
+      // Keep ownership of our child for cleanup, but never restart it over an
+      // already responding external coordinator on the same IPC key.
+      external_coordinator_ = true;
+      RCLCPP_WARN(get_logger(), "Connected coordinator PID %d differs from owned child %d",
+                  observed_pid, static_cast<int>(pid_));
+    }
+    if (server_pid_ != 0 && observed_pid != 0 && server_pid_ != observed_pid)
+      needs_joint_rebase_ = !last_published_positions_.empty();
+    if (observed_pid != 0) server_pid_ = observed_pid;
+    if (owns_coordinator_ && observed_pid == pid_)
+      // Use the queue that supplied this response, not a fresh key lookup:
+      // the key may already refer to a replacement external coordinator.
+      owned_queue_id_ = YP::YPSpur_get_connection_queue_id();
+    if (pid_ == 0) external_coordinator_ = true;
+    // Keep the original parameter reads and configured limits. Initialization
+    // never turns a missing device or failed exchange into a fatal node error.
+    double ignored = 0.0;
+    YP::YP_get_parameter(YP::YP_PARAM_MAX_VEL, &ignored);
+    YP::YP_get_parameter(YP::YP_PARAM_MAX_ACC_V, &ignored);
+    YP::YP_get_parameter(YP::YP_PARAM_MAX_W, &ignored);
+    YP::YP_get_parameter(YP::YP_PARAM_MAX_ACC_W, &ignored);
+    YP::YPSpur_set_vel(params_["vel"]);
+    YP::YPSpur_set_accel(params_["acc"]);
+    YP::YPSpur_set_angvel(params_["angvel"]);
+    YP::YPSpur_set_angaccel(params_["angacc"]);
+    YP::YP_set_io_data(dio_output_);
+    YP::YP_set_io_dir(dio_dir_);
+    for (auto &joint : joints_)
+    {
+      if (joint.vel_configured_) YP::YP_set_joint_vel(joint.id_, joint.vel_);
+      if (joint.accel_configured_) YP::YP_set_joint_accel(joint.id_, joint.accel_);
+      if (joint.stop_on_reconnect_)
+      {
+        YP::YP_joint_vel(joint.id_, 0.0);
+      }
+    }
+    if (stop_stale_motion_ && control_mode_ == ypspur_ros::msg::ControlMode::VELOCITY)
+      YP::YPSpur_vel(0.0, 0.0);
+    if (control_mode_ == ypspur_ros::msg::ControlMode::OPEN) YP::YP_openfree();
+    else if (control_mode_ == ypspur_ros::msg::ControlMode::TORQUE) YP::YPSpur_free();
+    if (YP::YP_get_error_state()) return false;
+    for (auto &joint : joints_) joint.stop_on_reconnect_ = false;
+    stop_stale_motion_ = false;
+    ipc_connected_ = true;
+    return true;
+  }
+
 
   enum OdometryMode
   {
@@ -174,11 +413,14 @@ private:
   public:
     int id_;
     std::string name_;
-    double accel_;
-    double vel_;
-    double angle_ref_;
-    double vel_ref_;
-    double vel_end_;
+    double accel_ = 0.0;
+    double vel_ = 0.0;
+    double angle_ref_ = 0.0;
+    double vel_ref_ = 0.0;
+    double vel_end_ = 0.0;
+    bool vel_configured_ = false;
+    bool accel_configured_ = false;
+    bool stop_on_reconnect_ = false;
     enum control_mode_
     {
       STOP,
@@ -186,7 +428,7 @@ private:
       POSITION,
       TRAJECTORY
     };
-    control_mode_ control_;
+    control_mode_ control_ = STOP;
     trajectory_msgs::msg::JointTrajectory cmd_joint_;
   };
   std::vector<JointParams> joints_;
@@ -238,6 +480,7 @@ private:
   {
     // RCLCPP_INFO(this->get_logger(), "cbControlMode");
     control_mode_ = msg->vehicle_control_mode;
+    if (!ipc_connected_) return;
     switch (control_mode_)
     {
       case ypspur_ros::msg::ControlMode::OPEN:
@@ -252,6 +495,7 @@ private:
   }
   void cbCmdVel(const geometry_msgs::msg::Twist::ConstSharedPtr& msg)
   {
+    if (!connection_ready_) return;
     // RCLCPP_INFO(this->get_logger(), "cbCmdVel");
     cmd_vel_ = msg;
     cmd_vel_time_ = SteadyClock::now();
@@ -262,6 +506,7 @@ private:
   }
   void cbJoint(const trajectory_msgs::msg::JointTrajectory::ConstSharedPtr& msg)
   {
+    if (!connection_ready_) return;
     // RCLCPP_INFO(this->get_logger(), "cbJoint");
     const rclcpp::Time now = rclcpp::Clock(rcl_clock_type_t::RCL_ROS_TIME).now();
 
@@ -299,7 +544,10 @@ private:
           p.velocities[0] = 0.0;
         else
           p.velocities[0] = cmd.velocities[i];
-        p.positions[0] = cmd.positions[i];
+        const auto joint_it = joint_name_to_num_.find(name);
+        const double offset = joint_it == joint_name_to_num_.end()
+            ? 0.0 : joint_offsets_[joint_it->second];
+        p.positions[0] = cmd.positions[i] - offset;
 
         cmd_joint.points.push_back(p);
       }
@@ -323,17 +571,20 @@ private:
     // RCLCPP_INFO(this->get_logger(), "cbSetVel");
     // printf("set_vel %d %d %f\n", num, joints_[num].id_, msg->data);
     joints_[num].vel_ = msg->data;
-    YP::YP_set_joint_vel(joints_[num].id_, joints_[num].vel_);
+    joints_[num].vel_configured_ = true;
+    if (ipc_connected_) YP::YP_set_joint_vel(joints_[num].id_, joints_[num].vel_);
   }
   void cbSetAccel(const std_msgs::msg::Float32::ConstSharedPtr& msg, int num)
   {
     // RCLCPP_INFO(this->get_logger(), "cbSetAccel");
     // printf("set_accel %d %d %f\n", num, joints_[num].id_, msg->data);
     joints_[num].accel_ = msg->data;
-    YP::YP_set_joint_accel(joints_[num].id_, joints_[num].accel_);
+    joints_[num].accel_configured_ = true;
+    if (ipc_connected_) YP::YP_set_joint_accel(joints_[num].id_, joints_[num].accel_);
   }
   void cbVel(const std_msgs::msg::Float32::ConstSharedPtr& msg, int num)
   {
+    if (!connection_ready_) return;
     // RCLCPP_INFO(this->get_logger(), "cbVel");
     // printf("vel_ %d %d %f\n", num, joints_[num].id_, msg->data);
     joints_[num].vel_ref_ = msg->data;
@@ -342,13 +593,15 @@ private:
   }
   void cbAngle(const std_msgs::msg::Float32::ConstSharedPtr& msg, int num)
   {
+    if (!connection_ready_) return;
     // RCLCPP_INFO(this->get_logger(), "cbAngle");
-    joints_[num].angle_ref_ = msg->data;
+    joints_[num].angle_ref_ = msg->data - joint_offsets_[num];
     joints_[num].control_ = JointParams::POSITION;
     YP::YP_joint_ang(joints_[num].id_, joints_[num].angle_ref_);
   }
   void cbJointPosition(const ypspur_ros::msg::JointPositionControl::ConstSharedPtr& msg)
   {
+    if (!connection_ready_) return;
     // RCLCPP_INFO(this->get_logger(), "cbJointPosition");
     int i = 0;
     for (auto& name : msg->joint_names)
@@ -362,11 +615,13 @@ private:
       // printf("%s %d %d  %f", name.c_str(), num, joints_[num].id_, msg->positions[i]);
       joints_[num].vel_ = msg->velocities[i];
       joints_[num].accel_ = msg->accelerations[i];
-      joints_[num].angle_ref_ = msg->positions[i];
+      joints_[num].angle_ref_ = msg->positions[i] - joint_offsets_[num];
+      joints_[num].vel_configured_ = true;
+      joints_[num].accel_configured_ = true;
       joints_[num].control_ = JointParams::POSITION;
 
-      YP::YP_set_joint_vel(joints_[num].id_, joints_[num].vel_);
-      YP::YP_set_joint_accel(joints_[num].id_, joints_[num].accel_);
+      if (ipc_connected_) YP::YP_set_joint_vel(joints_[num].id_, joints_[num].vel_);
+      if (ipc_connected_) YP::YP_set_joint_accel(joints_[num].id_, joints_[num].accel_);
       YP::YP_joint_ang(joints_[num].id_, joints_[num].angle_ref_);
       i++;
     }
@@ -402,9 +657,9 @@ private:
         break;
     }
     if (dio_output_ != dio_output_prev)
-      YP::YP_set_io_data(dio_output_);
+      if (ipc_connected_) YP::YP_set_io_data(dio_output_);
     if (dio_dir_ != dio_dir_prev)
-      YP::YP_set_io_dir(dio_dir_);
+      if (ipc_connected_) YP::YP_set_io_dir(dio_dir_);
 
     const rclcpp::Duration toggle_duration(msg->toggle_time);
     if (toggle_duration > rclcpp::Duration::from_seconds(0.0))
@@ -425,9 +680,9 @@ private:
     dio_dir_ |= dio_output_default_ & mask;
 
     if (dio_output_ != dio_output_prev)
-      YP::YP_set_io_data(dio_output_);
+      if (ipc_connected_) YP::YP_set_io_data(dio_output_);
     if (dio_dir_ != dio_dir_prev)
-      YP::YP_set_io_dir(dio_dir_);
+      if (ipc_connected_) YP::YP_set_io_dir(dio_dir_);
 
     dio_revert_[id_] = SteadyClock::time_point{};
   }
@@ -444,9 +699,11 @@ private:
     device_error_state_ |= err;
 
     if (device_error_report_time_ == SteadyClock::time_point{} ||
-        device_error_report_time_ + std::chrono::seconds(1) < steady_now || connection_down ||
+        device_error_report_time_ + std::chrono::seconds(1) < steady_now ||
+        connection_down != diagnostics_connection_down_ ||
         device_error_state_ != device_error_state_prev_)
     {
+      diagnostics_connection_down_ = connection_down;
       device_error_report_time_ = steady_now;
       device_error_state_prev_ = device_error_state_;
 
@@ -828,126 +1085,13 @@ public:
       PUBLISH_TOPIC_DIAGNOSTICS, rclcpp::QoS(rclcpp::KeepLast(1)));
 
     pid_ = 0;
-    for (int i = 0; i < 2; i++)
-    {
-      if (i > 0 || YP::YPSpur_initex(key_) < 0)
-      {
-        std::vector<std::string> args =
-            {
-              ypspur_bin_,
-              "-d", port_,
-              "--admask", ad_mask,
-              "--msq-key", std::to_string(key_)
-            };
-        if (digital_input_enable_)
-          args.push_back(std::string("--enable-get-digital-io"));
-        if (simulate_)
-          args.push_back(std::string("--without-device"));
-        if (param_file_.size() > 0)
-        {
-          args.push_back(std::string("-p"));
-          args.push_back(param_file_);
-        }
-
-        char** argv = new char*[args.size() + 1];
-        for (unsigned int i = 0; i < args.size(); i++)
-        {
-          argv[i] = new char[args[i].size() + 1];
-          memcpy(argv[i], args[i].c_str(), args[i].size());
-          argv[i][args[i].size()] = 0;
-        }
-        argv[args.size()] = nullptr;
-
-        int msq = msgget(key_, 0666 | IPC_CREAT);
-        msgctl(msq, IPC_RMID, nullptr);
-
-        RCLCPP_WARN(this->get_logger(), "launching ypspur-coordinator");
-        pid_ = fork();
-        if (pid_ == -1)
-        {
-          const int err = errno;
-          throw(std::runtime_error(std::string("failed to fork process: ") + strerror(err)));
-        }
-        else if (pid_ == 0)
-        {
-          execvp(ypspur_bin_.c_str(), argv);
-          throw(std::runtime_error("failed to start ypspur-coordinator"));
-        }
-
-        for (unsigned int i = 0; i < args.size(); i++)
-          delete argv[i];
-        delete argv;
-
-        for (int i = 4; i >= 0; i--)
-        {
-          int status;
-          if (waitpid(pid_, &status, WNOHANG) == pid_)
-          {
-            if (WIFSIGNALED(status))
-            {
-              throw(std::runtime_error(
-                  "ypspur-coordinator dead immediately by signal " + std::to_string(WTERMSIG(status))));
-            }
-            if (WIFEXITED(status))
-            {
-              throw(std::runtime_error(
-                  "ypspur-coordinator dead immediately with exit code " + std::to_string(WEXITSTATUS(status))));
-            }
-            throw(std::runtime_error("ypspur-coordinator dead immediately"));
-          }
-          else if (i == 0)
-          {
-            throw(std::runtime_error("failed to init libypspur"));
-          }
-          rclcpp::sleep_for(std::chrono::nanoseconds(static_cast<int64_t>(1*1e9)));
-          if (YP::YPSpur_initex(key_) >= 0)
-            break;
-        }
-      }
-      double ret;
-      std::atomic<bool> done(false);
-      auto get_vel_thread = [&ret, &done]
-      {
-        double test_v, test_w;
-        ret = YP::YPSpur_get_vel(&test_v, &test_w);
-        done = true;
-      };
-      std::thread spur_test = std::thread(get_vel_thread);
-      rclcpp::sleep_for(std::chrono::nanoseconds(static_cast<int64_t>(0.1 * 1e9)));
-      if (!done)
-      {
-        // There is no way to kill thread safely in C++11
-        // So, just leave it detached.
-        spur_test.detach();
-        RCLCPP_WARN(this->get_logger(), "ypspur-coordinator seems to be down - launching");
-        continue;
-      }
-      spur_test.join();
-      if (ret < 0)
-      {
-        RCLCPP_WARN(this->get_logger(), "ypspur-coordinator returns error - launching");
-        continue;
-      }
-      RCLCPP_WARN(this->get_logger(), "ypspur-coordinator launched");
-      break;
-    }
-
-    RCLCPP_INFO(this->get_logger(), "ypspur-coordinator conneceted");
+    ad_mask_ = ad_mask;
     signal(SIGINT, sigintHandler);
-
-    YP::YP_get_parameter(YP::YP_PARAM_MAX_VEL, &params_["vel"]);
-    YP::YP_get_parameter(YP::YP_PARAM_MAX_ACC_V, &params_["acc"]);
-    YP::YP_get_parameter(YP::YP_PARAM_MAX_W, &params_["angvel"]);
-    YP::YP_get_parameter(YP::YP_PARAM_MAX_ACC_W, &params_["angacc"]);
-    
-    if (this->get_parameter("vel").get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET)
-      RCLCPP_WARN(this->get_logger(), "default \"vel\" %0.3f used", (float)params_["vel"]);
-    if (this->get_parameter("acc").get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET)
-      RCLCPP_WARN(this->get_logger(), "default \"acc\" %0.3f used", (float)params_["acc"]);
-    if (this->get_parameter("angvel").get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET)
-      RCLCPP_WARN(this->get_logger(), "default \"angvel\" %0.3f used", (float)params_["angvel"]);
-    if (this->get_parameter("angacc").get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET)
-      RCLCPP_WARN(this->get_logger(), "default \"angacc\" %0.3f used", (float)params_["angacc"]);
+    signal(SIGTERM, sigintHandler);
+    connection_pub_ = create_publisher<ypspur_ros::msg::ConnectionState>(
+        "connection_state", rclcpp::QoS(1).reliable().transient_local());
+    joint_offsets_.assign(joints_.size(), 0.0);
+    connectionEvent("disconnected", "initializing");
 
     // params_["vel"] = read_parameter<double>(*this, "vel", params_["vel"]);
     params_["vel"] = read_parameter_or_die<double>(*this, "vel");
@@ -958,28 +1102,19 @@ public:
     // params_["angacc"] = read_parameter<double>(*this, "angacc", params_["angacc"]);
     params_["angacc"] = read_parameter_or_die<double>(*this, "angacc");
 
-    YP::YPSpur_set_vel(params_["vel"]);
-    YP::YPSpur_set_accel(params_["acc"]);
-    YP::YPSpur_set_angvel(params_["angvel"]);
-    YP::YPSpur_set_angaccel(params_["angacc"]);
-
-    YP::YP_set_io_data(dio_output_);
-    YP::YP_set_io_dir(dio_dir_);
-
     executor_.add_node(this->get_node_base_interface());
   }
   ~YpspurRosNode()
   {
-    // Kill ypspur-coordinator if the communication is still active.
-    if (pid_ > 0 && YP::YP_get_error_state() == 0)
+    YP::YPSpur_close_client();
+    if (owns_coordinator_ && pid_ > 0)
     {
-      RCLCPP_INFO(this->get_logger(), "killing ypspur-coordinator (%d)", (int)pid_);
       kill(pid_, SIGINT);
-      int status;
-      waitpid(pid_, &status, 0);
-      RCLCPP_INFO(this->get_logger(), "ypspur-coordinator is killed (status: %d)", status);
+      int status = 0;
+      while (waitpid(pid_, &status, 0) < 0 && errno == EINTR) {}
     }
   }
+
   bool spin()
   {
     geometry_msgs::msg::TransformStamped odom_trans;
@@ -1029,6 +1164,14 @@ public:
       const SteadyClock::time_point steady_now = SteadyClock::now();
       const float dt = 1.0 / params_["hz"];
 
+      if (!ensureConnection())
+      {
+        updateDiagnostics(now, steady_now, true);
+        executor_.spin_once(std::chrono::milliseconds(1));
+        loop.sleep();
+        continue;
+      }
+
       if (cmd_vel_ && cmd_vel_expire_ > std::chrono::duration<double>::zero())
       {
         if (cmd_vel_time_ + cmd_vel_expire_ < steady_now)
@@ -1072,6 +1215,15 @@ public:
             y = odom.pose.pose.position.y + dt * v * sinf(yaw);
           }
 
+          if (joints_.empty() && !connection_ready_)
+          {
+            executor_.spin_some();
+            if (!discardRecoveryMotionCommands()) break;
+            if (g_shutdown) break;
+            connection_ready_ = true;
+            ++connection_generation_;
+            connectionEvent("recovered", "fresh_odometry_sample", t);
+          }
           const rclcpp::Time current_stamp(static_cast<int64_t>(t * 1e9), rcl_clock_type_t::RCL_ROS_TIME);
           if (!avoid_publishing_duplicated_odom_ || (current_stamp > previous_odom_stamp_))
           {
@@ -1275,11 +1427,30 @@ public:
             }
             joint.header.stamp = rclcpp::Time(static_cast<int64_t>(t * 1e9), rcl_clock_type_t::RCL_ROS_TIME);
           }
-          p_pub_joint_state_->publish(joint);
+          if (!connection_ready_)
+          {
+            // Consume commands queued during the last synchronous probe while
+            // callbacks still know the connection is recovering.
+            executor_.spin_some();
+            if (!discardRecoveryMotionCommands()) break;
+            if (needs_joint_rebase_ && last_published_positions_.size() == joint.position.size())
+              for (size_t i = 0; i < joint.position.size(); ++i)
+                joint_offsets_[i] = last_published_positions_[i] - joint.position[i];
+            needs_joint_rebase_ = false;
+            if (g_shutdown) break;
+            connection_ready_ = true;
+            ++connection_generation_;
+            connectionEvent("recovered", "fresh_wheel_sample", t);
+          }
+          auto published_joint = joint;
+          for (size_t i = 0; i < published_joint.position.size(); ++i)
+            published_joint.position[i] += joint_offsets_[i];
+          last_published_positions_ = published_joint.position;
+          p_pub_joint_state_->publish(published_joint);
 
           for (unsigned int i = 0; i < joints_.size(); i++)
           {
-            joint_trans[i].transform.rotation = tf2::toMsg(tf2::Quaternion(z_axis_, joint.position[i]));
+            joint_trans[i].transform.rotation = tf2::toMsg(tf2::Quaternion(z_axis_, published_joint.position[i]));
             joint_trans[i].header.stamp = \
               rclcpp::Time(static_cast<int64_t>(t * 1e9),
                 rcl_clock_type_t::RCL_ROS_TIME) + rclcpp::Duration::from_seconds(tf_time_offset_);
@@ -1408,6 +1579,8 @@ public:
                 joints_[jid].angle_ref_ = cmd.positions[0];
                 joints_[jid].vel_end_ = vel_end_;
                 joints_[jid].vel_ = v_min;
+                joints_[jid].vel_configured_ = true;
+                joints_[jid].accel_configured_ = true;
 
                 YP::YP_set_joint_vel(joints_[jid].id_, v_min);
                 YP::YP_set_joint_accel(joints_[jid].id_, joints_[jid].accel_);
@@ -1477,42 +1650,12 @@ public:
       }
       updateDiagnostics(now, steady_now);
 
-      if (YP::YP_get_error_state())
-        break;
-
+      if (YP::YP_get_error_state()) disconnect("ipc_error");
       executor_.spin_once(std::chrono::duration<int64_t, std::milli>(1));
       loop.sleep();
-      // RCLCPP_INFO(this->get_logger(), "Time: %lf", (this->get_clock()->now() - now).seconds());
-
-      int status;
-      if (waitpid(pid_, &status, WNOHANG) == pid_)
-      {
-        if (WIFEXITED(status))
-        {
-          RCLCPP_ERROR(this->get_logger(), "ypspur-coordinator exited");
-        }
-        else
-        {
-          if (WIFSTOPPED(status))
-          {
-            RCLCPP_ERROR(this->get_logger(), "ypspur-coordinator dead with signal %d", 
-              WSTOPSIG(status));
-          }
-          else
-          {
-            RCLCPP_ERROR(this->get_logger(), "ypspur-coordinator dead");
-          }
-          updateDiagnostics(now, steady_now, true);
-        }
-        break;
-      }
+      checkCoordinator();
     }
     RCLCPP_INFO(this->get_logger(), "ypspur_ros main loop terminated");
-    if (YP::YP_get_error_state())
-    {
-      RCLCPP_ERROR(this->get_logger(), "ypspur-coordinator is not active");
-      return false;
-    }
     return true;
   }
 };

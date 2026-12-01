@@ -36,6 +36,10 @@ double joint_stamp()
 extern "C"
 {
 int YPSpur_initex(int) { return 1; }
+int YPSpur_initex_reconnect(int, int) { read_mode(); return mode == "connection_error" ? -1 : 1; }
+int YPSpur_get_coordinator_pid() { return mode == "restarted" ? 2002 : 2001; }
+int YPSpur_get_connection_queue_id() { return -1; }
+void YPSpur_close_client() {}
 int YP_get_error_state() { return mode == "connection_error" ? 1 : 0; }
 double YP_get_device_error_state(int, int *error) { *error = 0; return 0.0; }
 int YP_get_parameter(int, double *value) { *value = 1.0; return 1; }
@@ -64,7 +68,7 @@ double YPSpur_get_force(double *force, double *torque)
 }
 double YP_get_joint_ang(int id, double *value)
 {
-  *value = 0.3 + id * 0.1;
+  *value = (mode == "restarted" ? 0.0 : 0.3) + id * 0.1;
   return joint_stamp();
 }
 double YP_get_joint_vel(int id, double *value)
